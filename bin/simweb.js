@@ -298,6 +298,7 @@ async function main () {
   let lastInstall = null // params of the last zeus push, reinstalled after a device switch
   let reinstallAfterBoot = false
   let switchTo = null
+  const downloading = new Set()   // device ids with a download in flight
   function boot () {
     if (switchTo) { dev = switchTo; switchTo = null; state.device = dev; cloneFlash(dev, runDir) }
     try { fs.mkdirSync(path.dirname(LAST_DEVICE_FILE), { recursive: true }); fs.writeFileSync(LAST_DEVICE_FILE, JSON.stringify({ id: dev.id })) } catch {}
@@ -383,9 +384,14 @@ async function main () {
           const next = state.devices.find(d => d.id === id)
           if (!next) throw new Error('unknown device')
           res.writeHead(202).end()
+          // a second request mid-download (menu + API) would write the same zip twice: the first one switches
+          if (downloading.has(id)) return
           if (!next.downloaded) {
-            emit({ type: 'download', id, received: 0, total: next.size })
-            await downloadDevice(next, (received, total) => emit({ type: 'download', id, received, total }))
+            downloading.add(id)
+            try {
+              emit({ type: 'download', id, received: 0, total: next.size })
+              await downloadDevice(next, (received, total) => emit({ type: 'download', id, received, total }))
+            } finally { downloading.delete(id) }
             next.downloaded = true
             emit({ type: 'download', id, done: true })
           }

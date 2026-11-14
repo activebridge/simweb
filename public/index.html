@@ -324,13 +324,16 @@ import { parse, render, Log, Insights, mb } from '/logs.js'
 const $ = id => document.getElementById(id)
 const st = await (await fetch('/api/state')).json()
 // ---- device picker: downloaded firmware first, then the rest of Zepp's catalog ----
-// Display shape: round watches have equal sides; square-screen ones have corners at 21.8%
-// of the width (measured from Zepp's own screenshot masks: 85 px on a 390 px screen).
+// Display shape: round watches have equal sides; square-screen ones have the corner radius from Zepp's device list
+// ("Screen radius size", docs.zepp.com/docs/reference/related-resources/device-list/), one per screen size; a size
+// not listed gets 21.8% of the width (Zepp's screenshot masks: 85 px on a 390 px screen).
+const CORNER = { '390x450': 86, '320x380': 69, '336x384': 80, '432x514': 106, '194x368': 25, '348x442': 60, '302x320': 43, '306x354': 64 }
 let showOffscreen = false
 try { showOffscreen = localStorage.getItem('simweb.offscreen') === '1' } catch {}
 function shapeScreen () {
   const [w, h] = (device.ratio || '1*1').split(/[*x]/).map(Number)
-  $('screen').style.borderRadius = showOffscreen ? '12px' : w === h ? '50%' : `21.8% / ${(21.8 * w) / h}%`
+  const r = CORNER[w + 'x' + h] || 0.218 * w
+  $('screen').style.borderRadius = showOffscreen ? '12px' : w === h ? '50%' : `${(100 * r) / w}% / ${(100 * r) / h}%`
   $('offscreen').classList.toggle('on', showOffscreen)
 }
 $('offscreen').onclick = () => {
@@ -559,7 +562,9 @@ function connectEvents () {
       else if (ev.url) { settingsClosed = false; $('phone').hidden = false; $('phoneOpen').hidden = true; $('settings').src = ev.url }
     }
   }
-  events.onclose = () => setTimeout(connectEvents, 1000)
+  // server gone → reload, so the service worker swaps in offline.html (it only answers navigations)
+  events.onclose = () => fetch('/api/state', { cache: 'no-store' })
+    .then(() => setTimeout(connectEvents, 1000), () => location.reload())
 }
 connectEvents()
 
