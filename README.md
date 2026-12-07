@@ -77,7 +77,7 @@ firmware — and replaces the shell.
 
 ### ⌚ Watch
 
-- **Real firmware** in headless QEMU, streamed to the page over VNC. Click = tap, drag = swipe.
+- **Real firmware** in headless QEMU, streamed to the page over QMP. Click = tap, drag = swipe, wheel = scroll.
 - **Display mask**: round watches are a circle, square-screen ones get rounded corners (21.8 % of
   the width, measured from Zepp's own masks). **Off-screen** shows what your app draws outside
   the display.
@@ -235,7 +235,7 @@ opens that from then on: its own Dock icon and name instead of the browser's. `-
 
 ```
 browser tab ─────────────── localhost:7650 (node helper) ─────────── qemu (headless, real firmware)
- ├ screen        ◄─ ws /vnc ───── VNC proxy ────────────────────────── -vnc
+ ├ screen        ◄► ws /screen ── screendump frames / touch events ◄─► -qmp
  ├ controls      ── HTTP ──────── Config / ScreenRest / ScreenShot ──► ws :7833 (firmware)
  ├ logs          ◄─ ws /serial ── parsed serial + bridge events ◄───── -serial stdio
  ├ side iframe   ── ws /bridge ── JSON-RPC router (storage, fetch) ──► ws :7833 "HMSDK" (BLE)
@@ -251,7 +251,7 @@ zeus dev ── socket.io ──► install: device.zip ──► "Project insta
 
 | Path | What |
 |---|---|
-| `bin/simweb.js` | the helper: QEMU, VNC proxy, zeus install, HTTP API |
+| `bin/simweb.js` | the helper: QEMU, screen + touch over QMP, zeus install, HTTP API |
 | `lib/bridge.js` | the phone side: JSON-RPC router and fault layer |
 | `public/` | the page, the log parser, the shim |
 | `~/.simweb/` | state: controls, storage, last device |

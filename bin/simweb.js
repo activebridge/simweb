@@ -73,6 +73,9 @@ function findQemu () {
   if (args.qemu) return args.qemu
   const hit = (QEMU_CANDIDATES[process.platform] || []).find(p => fs.existsSync(p))
   if (!hit) die('Zepp Simulator not found. Install it from https://docs.zepp.com/docs/guides/tools/simulator/download/ (or pass --qemu <path>)')
+  // A fresh install ships qemu without the exec bit (the Zepp app chmods it on its first launch);
+  // macOS blocks us from changing an app bundle, so say what to do.
+  if (process.platform !== 'win32') try { fs.accessSync(hit, fs.constants.X_OK) } catch { die(`qemu is not executable. Open the Zepp Simulator app once, or run: chmod +x "${hit}"`) }
   return hit
 }
 
@@ -208,9 +211,6 @@ function cloneFlash (dev, dir) {
 function prepareRunDir (dev) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'simweb-'))
   cloneFlash(dev, dir)
-  // -vnc needs a keymap file; the bundle ships none. Touch-only watch, so a stub works.
-  fs.mkdirSync(path.join(dir, 'keymaps'))
-  fs.writeFileSync(path.join(dir, 'keymaps', 'en-us'), '# minimal\na 0x1e\nb 0x30\nspace 0x39\nReturn 0x1c\n')
   return dir
 }
 
@@ -240,7 +240,7 @@ async function main () {
   const qemu = findQemu()
   const devices = await listDevices()
   let dev = pickDevice(devices)
-  const vncPort = await freePort()
+  const qmpPort = await freePort()
   const wsPort = await freePort()
   const runDir = prepareRunDir(dev)
 
@@ -272,11 +272,11 @@ async function main () {
     '-kernel', path.join(CACHE, dev.id, 'main.elf'),
     '-nic', `user,id=usernet,hostfwd=tcp:127.0.0.1:${wsPort}-:7833,model=lan9118`,
     '-display', 'none',
-    '-vnc', `127.0.0.1:${vncPort - 5900}`,
+    // Screen and touch go over QMP: Zepp's qemu (2.1.3+, Apple Silicon build) has no VNC.
+    '-qmp', `tcp:127.0.0.1:${qmpPort},server=on,wait=off`,
     '-name', 'simweb',
     '-serial', 'stdio',
   ]
-  if (vncPort < 5900) die('no free VNC port')
 
   let proc = null
   // Firmware the Zepp Simulator did not download itself (simweb's downloads, or old `support`
@@ -294,6 +294,104 @@ async function main () {
     console.log('simweb: firmware patch: ' + (status || 'failed'))
   }
 
+  // QMP (qemu's JSON control socket): screendump for frames, input-send-event for touch.
+  let qmp = null // the command function while connected
+  function connectQmp (forProc) {
+    const sock = net.connect(qmpPort, '127.0.0.1')
+    const pending = new Map()
+    let seq = 0
+    let buf = ''
+    const cmd = (execute, args) => new Promise((resolve, reject) => {
+      pending.set(++seq, { resolve, reject })
+      sock.write(JSON.stringify({ execute, arguments: args, id: seq }) + '\n')
+    })
+    sock.on('data', d => {
+      buf += d
+      let i
+      while ((i = buf.indexOf('\n')) >= 0) {
+        const m = JSON.parse(buf.slice(0, i))
+        buf = buf.slice(i + 1)
+        const p = pending.get(m.id)
+        if (!p) continue // greeting, events
+        pending.delete(m.id)
+        if (m.error) p.reject(new Error(m.error.desc)); else p.resolve(m.return)
+      }
+    })
+    sock.on('connect', () => { cmd('qmp_capabilities').catch(() => {}); qmp = cmd; pumpScreen() })
+    sock.on('error', () => {})
+    sock.on('close', () => {
+      for (const p of pending.values()) p.reject(new Error('qemu closed'))
+      if (qmp === cmd) qmp = null
+      // qemu opens the socket a moment after spawn; retry while this qemu runs
+      if (proc === forProc && proc.exitCode === null) setTimeout(() => connectQmp(forProc), 200)
+    })
+  }
+
+  // Frames: screendump (~2 ms) about 30 times a second while a page watches; only changes are sent.
+  const screenClients = new Set()
+  let lastFrame = null
+  let pumping = false
+  async function pumpScreen () {
+    if (pumping) return
+    pumping = true
+    const file = path.join(runDir, 'screen.ppm')
+    while (qmp && screenClients.size) {
+      const t = Date.now()
+      try {
+        await qmp('screendump', { filename: file })
+        const frame = await fs.promises.readFile(file)
+        if (!lastFrame || !frame.equals(lastFrame)) {
+          lastFrame = frame
+          for (const ws of screenClients) ws.send(frame)
+        }
+      } catch {}
+      await new Promise(resolve => setTimeout(resolve, Math.max(0, 33 - (Date.now() - t))))
+    }
+    pumping = false
+  }
+
+  // Touch. The watch's pointer is a RELATIVE PS/2 mouse: the firmware sums deltas into its own
+  // cursor and clamps it to the screen, so it drifts from ours. On every press, move far up-left
+  // (clamps it to 0,0), then to the point, then press, as separate firmware samples: deltas that
+  // arrive together get summed, which would cancel the opposite-sign moves. PS/2 sends at most
+  // ~500 px of motion per event, so the jump stays under that (screens are ≤ 480 px).
+  const TOUCH_STEP = 50 // ms
+  let touch = { x: 0, y: 0, down: false }
+  let touchQueue = null // events that arrive mid-resync, replayed after it
+  const qmpInput = events => qmp && qmp('input-send-event', { events }).catch(() => {})
+  const rel = (dx, dy) => [{ type: 'rel', data: { axis: 'x', value: dx } }, { type: 'rel', data: { axis: 'y', value: dy } }]
+  function applyTouch ({ x, y, down }) {
+    const events = x !== touch.x || y !== touch.y ? rel(x - touch.x, y - touch.y) : []
+    if (down !== touch.down) events.push({ type: 'btn', data: { down, button: 'left' } })
+    touch = { x, y, down }
+    if (events.length) qmpInput(events)
+  }
+  function onTouch (ev) {
+    if (touchQueue) return touchQueue.push(ev)
+    if (!ev.down || touch.down) return applyTouch(ev)
+    touchQueue = [ev]
+    qmpInput(rel(-500, -500))
+    touch = { x: 0, y: 0, down: false }
+    setTimeout(() => applyTouch({ ...ev, down: false }), TOUCH_STEP)
+    setTimeout(() => { const queued = touchQueue; touchQueue = null; queued.forEach(applyTouch) }, 2 * TOUCH_STEP)
+  }
+  // Wheel = PS/2 wheel buttons, as noVNC sent them.
+  const onWheel = dir => qmpInput([true, false].map(down => ({ type: 'btn', data: { down, button: dir < 0 ? 'wheel-up' : 'wheel-down' } })))
+  // Keys = PS/2 keyboard, as noVNC sent them (the firmware reads some as watch buttons).
+  // KeyboardEvent.code → qemu qcode; unknown codes are dropped.
+  const QCODES = {
+    Enter: 'ret', Escape: 'esc', Backspace: 'backspace', Tab: 'tab', Space: 'spc', Delete: 'delete', Insert: 'insert',
+    Home: 'home', End: 'end', PageUp: 'pgup', PageDown: 'pgdn', ArrowUp: 'up', ArrowDown: 'down', ArrowLeft: 'left', ArrowRight: 'right',
+    ShiftLeft: 'shift', ShiftRight: 'shift_r', ControlLeft: 'ctrl', ControlRight: 'ctrl_r', AltLeft: 'alt', AltRight: 'alt_r',
+    Minus: 'minus', Equal: 'equal', BracketLeft: 'bracket_left', BracketRight: 'bracket_right', Semicolon: 'semicolon',
+    Quote: 'apostrophe', Backquote: 'grave_accent', Backslash: 'backslash', Comma: 'comma', Period: 'dot', Slash: 'slash',
+  }
+  const qcodeOf = code => QCODES[code] || (/^(Key[A-Z]|Digit\d|F\d\d?)$/.test(code) ? code.replace(/^(Key|Digit)/, '').toLowerCase() : null)
+  function onKey (code, down) {
+    const qcode = qcodeOf(code)
+    if (qcode) qmpInput([{ type: 'key', data: { down, key: { type: 'qcode', data: qcode } } }])
+  }
+
   let rebooting = false
   let lastInstall = null // params of the last zeus push, reinstalled after a device switch
   let reinstallAfterBoot = false
@@ -306,6 +404,9 @@ async function main () {
     console.log(`simweb: booting ${dev.name}`)
     logEntry({ src: 'watch', sep: `booting ${dev.name}` })
     proc = spawn(qemu, qemuArgs(), { cwd: path.dirname(qemu), stdio: ['ignore', 'pipe', 'pipe'] })
+    lastFrame = null
+    touch = { x: 0, y: 0, down: false }
+    connectQmp(proc)
     let partial = ''
     const onSerial = chunk => {
       const lines = (partial + chunk.toString('utf8')).split(/\r?\n/)
@@ -453,28 +554,26 @@ async function main () {
         err => res.writeHead(502).end(err.message))
       return
     }
-    if (url.pathname.startsWith('/novnc/')) {
-      const base = path.join(ROOT, 'node_modules', '@novnc', 'novnc')
-      const file = path.join(base, path.normalize(url.pathname.slice('/novnc/'.length)))
-      if (!file.startsWith(base)) { res.writeHead(403).end(); return }
-      serveFile(res, file)
-      return
-    }
     const rel = url.pathname === '/' ? 'index.html' : path.normalize(url.pathname.slice(1))
     const file = path.join(ROOT, 'public', rel)
     if (!file.startsWith(path.join(ROOT, 'public'))) { res.writeHead(403).end(); return }
     serveFile(res, file)
   })
 
-  // /vnc: browser ws <-> qemu VNC tcp (what websockify does, minus the package).
-  const vncWss = new WebSocketServer({ noServer: true })
-  vncWss.on('connection', ws => {
-    const sock = net.connect(vncPort, '127.0.0.1')
-    sock.on('data', d => ws.readyState === 1 && ws.send(d))
-    ws.on('message', d => sock.write(d))
-    sock.on('close', () => ws.close())
-    sock.on('error', () => ws.close())
-    ws.on('close', () => sock.destroy())
+  // /screen: PPM frames out; touch { x, y, down }, wheel { wheel: ±1 } and key { key: code, down } in.
+  const screenWss = new WebSocketServer({ noServer: true })
+  screenWss.on('connection', ws => {
+    screenClients.add(ws)
+    if (lastFrame) ws.send(lastFrame)
+    pumpScreen()
+    ws.on('message', d => {
+      let m
+      try { m = JSON.parse(d) } catch { return }
+      if (m.wheel) onWheel(m.wheel)
+      else if (typeof m.key === 'string') onKey(m.key, !!m.down)
+      else if (Number.isFinite(m.x) && Number.isFinite(m.y)) onTouch({ x: Math.round(m.x), y: Math.round(m.y), down: !!m.down })
+    })
+    ws.on('close', () => screenClients.delete(ws))
   })
 
   const serialWss = new WebSocketServer({ noServer: true })
@@ -675,7 +774,7 @@ async function main () {
       bridgeWss.handleUpgrade(req, sock, head, ws => bridge.connect(role === 'side' ? 'side' : 'settings', ws))
       return
     }
-    const wss = pathname === '/vnc' ? vncWss : pathname === '/serial' ? serialWss : pathname === '/events' ? eventsWss : null
+    const wss = pathname === '/screen' ? screenWss : pathname === '/serial' ? serialWss : pathname === '/events' ? eventsWss : null
     if (!wss) { sock.destroy(); return }
     wss.handleUpgrade(req, sock, head, ws => wss.emit('connection', ws, req))
   })

@@ -17,6 +17,9 @@ const CONSOLE_LEVEL = { ERROR: 'E', WARN: 'W', INFO: 'I', LOG: 'L', DEBUG: 'D' }
 
 // "10/5 [0]16:34:52.100 I/quickjs-libc SBEngine: msg"
 const FW_LINE = /^\d+\/\d+ \[\d+\](\d\d:\d\d:\d\d\.\d{3}) ([DVIWE])\/(\S+) (\S+?):\s?(.*)$/
+// Short form (Cheetah Pro OS 3.5 image, 2026-11-19): "I>0>57.889 quickjs- SBEngine msg" — seconds only, the tag cut
+// to 8 characters, no colon. Without it every line, app console and JS errors too, fell through as hidden system lines
+const FW_SHORT = /^([DVIWE])>\d+>[\d.]+ (\S+) (\S+) ?(.*)$/
 // "[Scope] [2026-10-05T16:34:52.097Z] [jsfwk.log  ] [name] [-] msg"
 const JSFWK = /^\[([^\]]+)\] \[(\d{4}-\d\d-\d\dT[\d:.]+Z)\] \[jsfwk\.(\w+)\s*\] \[([^\]]+)\] \[[^\]]*\] ?(.*)$/
 // Side framework loggers. The app-side worker's scope (w-proc-…) is shared with the app's own
@@ -49,13 +52,15 @@ export function parse (entry) {
 
 function parseWatch (raw, base) {
   const m = FW_LINE.exec(raw)
-  if (!m) {
+  const s = !m && FW_SHORT.exec(raw)
+  if (!m && !s) {
     if (JS_ERROR.test(raw)) return { ...base, type: 'line', level: 'E', tag: 'js', text: raw, sys: false }
     if (STACK.test(raw)) return { ...base, type: 'stack', text: raw.trim() }
     return { ...base, type: 'line', level: 'I', tag: 'fw', text: raw, sys: true }
   }
-  const [, hms, lvl, tag, , msg] = m
-  const time = utcClock(hms)
+  // the short form has no clock: arrival time; its 8-character 'quickjs-' is quickjs-libc
+  const [lvl, tag, msg] = m ? [m[2], m[3], m[5]] : [s[1], s[2] === 'quickjs-' ? 'quickjs-libc' : s[2], s[4]]
+  const time = m ? utcClock(m[1]) : base.time
   const app = JSFWK.exec(msg)
   if (app && tag === 'quickjs-libc') {
     const [, scope, , level, name, text] = app
