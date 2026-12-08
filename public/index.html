@@ -554,6 +554,8 @@ try { frameMode = localStorage.getItem('simweb.frame') || 'dark' } catch {}
 function drawFrame () {
   $('zframe').hidden = frameMode === 'off'
   $('zframe').className = frameMode
+  // the page's prefers-color-scheme / light-dark() follow the iframe's color-scheme, as the phone's theme does in Zepp; Off = the OS
+  $('settings').style.colorScheme = frameMode === 'off' ? '' : frameMode
   for (const b of document.querySelectorAll('#frameMode button')) b.classList.toggle('on', b.dataset.v === frameMode)
   $('frameCycle').textContent = { dark: '◐ Dark', light: '○ Light', off: '▢ Off' }[frameMode]
 }
