@@ -540,6 +540,8 @@ function showSettings () {
   if (has && !settingsClosed) {
     $('phoneTitle').textContent = (currentApp.name || 'App') + ' settings'
     $('zfTitle').textContent = currentApp.name || 'App'
+    // app.json module.setting.runtime.navigator "invisible": Zepp drops its title bar, the status bar stays
+    document.querySelector('#zframe .zf-bar').style.display = currentApp.navigator === 'invisible' ? 'none' : ''
     $('settings').src = '/settings.html?appId=' + currentApp.appId + '&t=' + Date.now()
   } else $('settings').src = 'about:blank'
 }

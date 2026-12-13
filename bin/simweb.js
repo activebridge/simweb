@@ -699,7 +699,7 @@ async function main () {
     const app = bridge.app
     if (!app) return null
     const has = rel => fs.existsSync(path.join(app.dir, rel))
-    return { rev: app.rev, appId: app.json.app.appId, name: app.json.app.appName, side: has('app-side/app-side.js'), settings: has('app-side/setting.js') }
+    return { rev: app.rev, appId: app.json.app.appId, name: app.json.app.appName, side: has('app-side/app-side.js'), settings: has('app-side/setting.js'), navigator: app.json.module?.setting?.runtime?.navigator }
   }
 
   // Unpack what the side service and settings app read: device app.json + app-side/.
